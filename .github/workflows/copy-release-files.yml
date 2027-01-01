@@ -1,0 +1,53 @@
+# Copies finished installers from the private build storage onto a hidden draft of this repository, from GitHub to GitHub,
+# so that they don't pass through anybody's own connection. Started by hand with a list of files, each with a read-only link
+# that ends within the hour, its size and its SHA-256. It writes to drafts only and publishes nothing.
+name: Copy release files
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: The draft's tag, such as ide-v1.135.11
+        required: true
+        type: string
+      files:
+        description: 'JSON list of {name, size, sha256, url}'
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: copy-release-files
+  cancel-in-progress: false
+
+jobs:
+  copy:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Copy each file, checked before it is uploaded
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          # Read from the event's file, not from the environment, and hidden before anything can print it
+          jq -r '.inputs.files | fromjson | .[].url' "$GITHUB_EVENT_PATH" | while IFS= read -r url; do echo "::add-mask::$url"; done
+          tag=$(jq -r '.inputs.tag' "$GITHUB_EVENT_PATH")
+          [[ $tag =~ ^ide-v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "not a release tag"; exit 1; }
+          [[ $(gh release view "$tag" --json isDraft --jq .isDraft) == true ]] || { echo "$tag isn't a hidden draft"; exit 1; }
+          mkdir "$RUNNER_TEMP/files"; cd "$RUNNER_TEMP/files"
+          count=$(jq '.inputs.files | fromjson | length' "$GITHUB_EVENT_PATH")
+          for ((i = 0; i < count; i++)); do
+            item() { jq -r --argjson i "$i" ".inputs.files | fromjson | .[\$i].$1" "$GITHUB_EVENT_PATH"; }
+            name=$(item name); size=$(item size); sha256=$(item sha256); url=$(item url)
+            [[ $name =~ ^KyubiCode-[A-Za-z0-9.-]+$ && $sha256 =~ ^[0-9a-f]{64}$ ]] || { echo "a bad name or checksum"; exit 1; }
+            [[ $url == https://release-assets.githubusercontent.com/* ]] || { echo "$name: not a link to a GitHub release file"; exit 1; }
+            curl --fail --silent --show-error --retry 4 --proto '=https' --output "$name" "$url"
+            [[ $(stat -c %s "$name") == "$size" ]] || { echo "$name: another size"; exit 1; }
+            echo "$sha256  $name" | sha256sum --check --strict
+            gh release upload "$tag" "$name"
+            echo "$name copied"
+          done
